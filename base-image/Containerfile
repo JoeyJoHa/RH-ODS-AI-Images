@@ -1,0 +1,176 @@
+# OpenShift AI Base Image with Python 3.11, CUDA 12.2.2, and PyTorch 2.2
+# Following NVIDIA's official CUDA patterns and OpenShift AI workbench-images approach
+# Multi-stage build with single-layer COPY optimization
+
+# Build arguments for base image (SHA256 for reproducibility)
+ARG REGISTRY=registry.redhat.io
+ARG REPOSITORY=ubi9
+ARG IMAGE_DIGEST=sha256:b68c21b2dd3e72abcf2f8dcfc77580e4030564d1243bfcb7cd64ccc5aa3e0a25
+ARG BASE_IMAGE=${REGISTRY}/${REPOSITORY}@${IMAGE_DIGEST}
+
+###########################################
+# Stage 1: Builder - Complete installation environment
+###########################################
+FROM ${BASE_IMAGE} AS builder
+
+# CUDA and runtime environment setup
+ENV NVARCH=x86_64 \
+    NVIDIA_REQUIRE_CUDA="cuda>=12.2 brand=tesla,driver>=525,driver<526 brand=unknown,driver>=525,driver<526 brand=nvidia,driver>=525,driver<526 brand=nvidiartx,driver>=525,driver<526 brand=geforce,driver>=525,driver<526 brand=geforcertx,driver>=525,driver<526 brand=quadro,driver>=525,driver<526 brand=quadrortx,driver>=525,driver<526 brand=titan,driver>=525,driver<526 brand=titanrtx,driver>=525,driver<526" \
+    NV_CUDA_CUDART_VERSION=12.2.140-1 \
+    CUDA_VERSION=12.2.2 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONUSERBASE=/opt/python-packages
+
+USER 0
+
+# Copy CUDA repository configuration
+COPY ../base-image/cuda.repo-x86_64 /etc/yum.repos.d/cuda.repo
+
+# Complete installation in single optimized layer: CUDA + Python + packages
+RUN NVIDIA_GPGKEY_SUM=d0664fbbdb8c32356d45de36c5984617217b2d0bef41b93ccecd326ba3b80c87 && \
+    # Set up NVIDIA GPG key
+    curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/rhel9/${NVARCH}/D42D0685.pub | sed '/^Version/d' > /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA && \
+    echo "$NVIDIA_GPGKEY_SUM  /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA" | sha256sum -c --strict - && \
+    # Install CUDA libraries and Python in single transaction
+    dnf upgrade -y && dnf install -y \
+        cuda-cudart-12-2-${NV_CUDA_CUDART_VERSION} \
+        cuda-compat-12-2 \
+        cuda-libraries-12-2 \
+        cuda-nvtx-12-2 \
+        libnpp-12-2 \
+        libcublas-12-2 \
+        libcufft-12-2 \
+        libcurand-12-2 \
+        libcusolver-12-2 \
+        libcusparse-12-2 \
+        python3.11 \
+        python3.11-pip \
+        python3.11-devel \
+        gcc \
+        gcc-c++ \
+        git \
+        wget \
+        glibc-langpack-en && \
+    # Create CUDA symlink and Python symlinks
+    ln -s cuda-12.2 /usr/local/cuda && \
+    ln -sf /usr/bin/python3.11 /usr/bin/python3 && \
+    ln -sf /usr/bin/python3.11 /usr/bin/python && \
+    ln -sf /usr/bin/pip3.11 /usr/bin/pip3 && \
+    ln -sf /usr/bin/pip3.11 /usr/bin/pip && \
+    # Set up CUDA paths
+    echo "/usr/local/nvidia/lib" >> /etc/ld.so.conf.d/nvidia.conf && \
+    echo "/usr/local/nvidia/lib64" >> /etc/ld.so.conf.d/nvidia.conf && \
+    # Create Python packages directory
+    mkdir -p ${PYTHONUSERBASE} && \
+    # Create staging directory for runtime artifacts
+    mkdir -p /opt/staging && \
+    # Cleanup in same layer to reduce image size
+    dnf -y clean all --enablerepo='*' && \
+    rm -rf /var/cache/dnf && \
+    find /var/log -type f -name "*.log" -exec rm -f {} \;
+
+# Install Python packages in single optimized layer
+COPY ../common/requirements.txt /tmp/requirements.txt
+RUN python3 -m pip install --user --upgrade pip setuptools wheel && \
+    python3 -m pip install --user --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cu121 \
+        'torch==2.2.0+cu121' \
+        'torchvision==0.17.0+cu121' \
+        'torchaudio==2.2.0+cu121' && \
+    python3 -m pip install --user --no-cache-dir -r /tmp/requirements.txt && \
+    rm /tmp/requirements.txt
+
+# Stage all runtime artifacts in single location for optimized COPY
+RUN mkdir -p /opt/staging/usr/local && \
+    mkdir -p /opt/staging/etc/ld.so.conf.d && \
+    mkdir -p /opt/staging/etc/pki/rpm-gpg && \
+    mkdir -p /opt/staging/etc/yum.repos.d && \
+    mkdir -p /opt/staging/opt && \
+    # Copy all CUDA artifacts to staging
+    cp -r /usr/local/cuda-12.2 /opt/staging/usr/local/ && \
+    cp -r /usr/local/cuda /opt/staging/usr/local/ && \
+    cp /etc/ld.so.conf.d/nvidia.conf /opt/staging/etc/ld.so.conf.d/ && \
+    cp /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA /opt/staging/etc/pki/rpm-gpg/ && \
+    cp /etc/yum.repos.d/cuda.repo /opt/staging/etc/yum.repos.d/ && \
+    cp -r /opt/python-packages /opt/staging/opt/
+
+###########################################
+# Stage 2: Runtime - Minimal image with copied artifacts
+###########################################
+FROM ${BASE_IMAGE} AS runtime
+
+# Runtime environment variables
+ENV NVARCH=x86_64 \
+    NVIDIA_REQUIRE_CUDA="cuda>=12.2" \
+    CUDA_VERSION=12.2.2 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/opt/app-root/src \
+    PYTHONUSERBASE=/opt/python-packages \
+    PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/opt/python-packages/bin:${PATH}" \
+    LD_LIBRARY_PATH="/usr/local/nvidia/lib:/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}"
+
+USER 0
+
+# Install only minimal runtime dependencies and create user in single layer
+RUN dnf upgrade -y && dnf install -y \
+        python3.11 \
+        python3.11-pip \
+        git \
+        wget \
+        which \
+        procps \
+        findutils \
+        glibc-langpack-en \
+        tar \
+        gzip && \
+    # Create Python symlinks
+    ln -sf /usr/bin/python3.11 /usr/bin/python3 && \
+    ln -sf /usr/bin/python3.11 /usr/bin/python && \
+    ln -sf /usr/bin/pip3.11 /usr/bin/pip3 && \
+    ln -sf /usr/bin/pip3.11 /usr/bin/pip && \
+    # Create OpenShift AI standard directory structure and user
+    mkdir -p ${HOME} /opt/app-root/bin /opt/app-root/etc && \
+    useradd -u 1001 -g 0 -r -m -d ${HOME} -s /sbin/nologin \
+        -c "Default user" default && \
+    # Cleanup in same layer
+    dnf -y clean all --enablerepo='*' && \
+    rm -rf /var/cache/dnf && \
+    find /var/log -type f -name "*.log" -exec rm -f {} \;
+
+# Copy all artifacts from builder stage in single optimized layer
+COPY --from=builder /opt/staging/ /
+
+# Set ownership for all copied artifacts in single layer
+RUN chgrp -R 0 ${HOME} /opt/app-root /opt/python-packages /etc/passwd && \
+    chmod -R g=u ${HOME} /opt/app-root /opt/python-packages /etc/passwd
+
+# Verify installation
+RUN python3 --version && \
+    python3 -c "import torch; print(f'PyTorch version: {torch.__version__}'); print(f'CUDA available: {torch.cuda.is_available()}')" && \
+    echo "Note: CUDA available will show 'False' during build (no GPU in build environment)" && \
+    echo "CUDA support will be available when running on GPU-enabled OpenShift nodes" && \
+    echo "Single-layer COPY optimized base image build completed successfully"
+
+# Labels for OpenShift compatibility and metadata
+LABEL name="odh-base-pytorch-ubi9" \
+      summary="Optimized OpenShift AI base image with Python 3.11, CUDA 12.2.2, and PyTorch 2.2" \
+      description="Single-layer COPY optimized runtime image following NVIDIA patterns and OpenShift AI best practices" \
+      io.k8s.display-name="OpenShift AI - Base PyTorch UBI9" \
+      io.k8s.description="Base image with Python 3.11, PyTorch, CUDA support, and core data science packages" \
+      io.openshift.tags="python,pytorch,cuda,base" \
+      maintainer="OpenShift AI Team" \
+      version="2.1"
+
+# Switch to non-root user and set working directory
+USER 1001
+WORKDIR ${HOME}
+
+# Default command to verify Python
+CMD ["python3", "--version"]

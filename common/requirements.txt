@@ -1,0 +1,11 @@
+# Python packages for OpenShift AI workbench images
+# Data Science and Machine Learning packages
+scikit-learn
+pandas
+numpy
+matplotlib
+seaborn
+
+
+# Note: PyTorch (torch, torchvision, torchaudio) is installed separately in the Containerfile
+# Note: pip, setuptools, wheel are upgraded separately in the Containerfile
